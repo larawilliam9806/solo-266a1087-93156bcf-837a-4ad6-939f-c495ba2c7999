@@ -235,6 +235,36 @@ class SwitchPoolTests(unittest.TestCase):
         a.release()
         b.release()
 
+    def test_forced_account_ignores_current_account(self) -> None:
+        _conn, account, lease = self.pool.acquire("pinned", account=NEW)
+        self.assertEqual(account, NEW)
+        self.assertEqual(self.pool.current_account, OLD)
+        lease.release()
+        # Unpinned acquires still follow the pool's current account.
+        _conn, account, lease = self.pool.acquire("normal")
+        self.assertEqual(account, OLD)
+        lease.release()
+
+    def test_forced_account_survives_switch_while_queued(self) -> None:
+        _c, _a, a = self.pool.acquire("A")
+        _c, _a, b = self.pool.acquire("B")
+        seen: dict[str, str] = {}
+
+        def pinned() -> None:
+            _conn, account, lease = self.pool.acquire("pinned", account=OLD)
+            seen["pinned"] = account.label
+            lease.release()
+
+        t = threading.Thread(target=pinned)
+        t.start()
+        time.sleep(0.1)
+        self.pool.request_switch(NEW)
+        a.release()  # probe succeeds, then the pinned waiter is granted OLD
+        t.join(3)
+        self.assertEqual(seen.get("pinned"), "old")
+        self.assertEqual(self.pool.snapshot()["current_account"], "new")
+        b.release()
+
 
 if __name__ == "__main__":
     unittest.main()

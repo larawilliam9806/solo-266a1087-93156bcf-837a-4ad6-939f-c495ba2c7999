@@ -68,6 +68,9 @@ class Waiter:
     slot: Optional[Slot] = None
     account: Optional[Account] = None
     error: Optional[BaseException] = None
+    # When set (e.g. a compare round pinning the configured old/new account),
+    # the grant uses this account instead of the pool's current one.
+    forced_account: Optional[Account] = None
 
 
 @dataclass
@@ -124,14 +127,22 @@ class SwitchPool:
             return self._current
 
     def acquire(
-        self, label: str, timeout: Optional[float] = 120.0
+        self,
+        label: str,
+        timeout: Optional[float] = 120.0,
+        account: Optional[Account] = None,
     ) -> tuple[Any, Account, "Lease"]:
         """Borrow a slot and open a connection on the account chosen at grant time.
 
         When both slots are busy the caller waits in FIFO order.  When a switch
         attempt is pending, the scheduler probes it before handing out slots.
+
+        ``account`` pins the connection to a specific account (used by compare
+        rounds, which must use the configured old/new roles regardless of any
+        switch).  When omitted, the pool's current account at grant time is
+        used -- that is what keeps inbound jobs following the switch.
         """
-        waiter = Waiter(label=label)
+        waiter = Waiter(label=label, forced_account=account)
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._cv:
             if self._closed:
@@ -259,11 +270,11 @@ class SwitchPool:
                         if slot is not None:
                             waiter = self._queue.popleft()
                             slot.state = "reserved"
+                            waiter.account = waiter.forced_account or self._current
                             waiter.slot = slot
-                            waiter.account = self._current
                             self._log(
                                 "scheduled",
-                                f"{waiter.label} 获准使用 {self._current.label} 建连",
+                                f"{waiter.label} 获准使用 {waiter.account.label} 建连",
                             )
                             self._cv.notify_all()
                             continue
@@ -338,6 +349,11 @@ class SwitchPool:
             self._cv.notify_all()
 
     # ------------------------------------------------------------------ views
+
+    def log_event(self, kind: str, message: str) -> None:
+        """Append an entry to the shared event stream (used by compare rounds)."""
+        with self._cv:
+            self._log(kind, message)
 
     def _log(self, kind: str, message: str) -> None:
         self._event_seq += 1

@@ -32,6 +32,13 @@ const ATTEMPT_LABEL = {
   failed: "试连失败",
 };
 
+const COMPARE_LABEL = {
+  waiting: "等待名额",
+  running: "对照中",
+  done: "对照完成",
+  failed: "对照失败",
+};
+
 const EVENT_LABEL = {
   queue: "排队",
   scheduled: "放行",
@@ -42,6 +49,9 @@ const EVENT_LABEL = {
   probing: "开始试连",
   "switch-succeeded": "换号成功",
   "switch-failed": "换号失败",
+  "compare-accepted": "受理对照",
+  "compare-done": "对照完成",
+  "compare-failed": "对照失败",
   timeout: "等待超时",
 };
 
@@ -50,6 +60,9 @@ const EVENT_CLASS = {
   "switch-failed": "bad",
   probing: "warn",
   "switch-accepted": "info",
+  "compare-done": "ok",
+  "compare-failed": "bad",
+  "compare-accepted": "info",
 };
 
 let latest = null;
@@ -98,6 +111,7 @@ async function poll() {
     latest = body.state;
     render(body.state);
     watchSwitch(body.state);
+    watchCompare(body.state);
   } catch (err) {
     $("#conn-badge").textContent = "连接 ?? / 2";
   }
@@ -107,6 +121,7 @@ function render(state) {
   renderHeader(state);
   renderJobs(state);
   renderSwitch(state);
+  renderCompare(state);
   renderSlots(state);
   renderOrders(state);
   renderEvents(state);
@@ -200,6 +215,93 @@ function renderSwitch(state) {
         ${err}
       </div>`;
   }).join("");
+}
+
+function sideLine(label, side) {
+  if (!side || side.ok === null) {
+    return `<div class="compare-side"><span>${esc(label)}</span><span class="muted">未执行</span></div>`;
+  }
+  if (side.ok) {
+    return `<div class="compare-side"><span>${esc(side.account)}</span><span class="ok-text">成功 · ${side.count} 笔</span></div>`;
+  }
+  return `<div class="compare-side"><span>${esc(side.account)}</span><span class="err">失败 · ${esc(side.error || "未知错误")}</span></div>`;
+}
+
+function orderChips(list) {
+  if (!list.length) return `<span class="muted">无</span>`;
+  return list.map((no) => `<span class="chip order-chip">${esc(no)}</span>`).join("");
+}
+
+function renderCompare(state) {
+  const pill = $("#compare-status");
+  const btn = $("#btn-compare");
+  const stageEl = $("#compare-stage");
+  const box = $("#compare-result");
+  const c = state.compare;
+  if (!c) {
+    pill.textContent = "未发起";
+    pill.className = "pill neutral";
+    btn.disabled = false;
+    stageEl.textContent = "";
+    box.innerHTML = `<div class="muted">两边查单结果对不上时，点“发起对照”。</div>`;
+    return;
+  }
+  const active = c.status === "waiting" || c.status === "running";
+  pill.textContent = COMPARE_LABEL[c.status] || c.status;
+  pill.className = "pill " + (
+    c.status === "done" ? "ok" :
+    c.status === "failed" ? "bad" :
+    c.status === "running" ? "warn" : "info"
+  );
+  btn.disabled = active;
+  stageEl.textContent = active ? (c.stage || "") : "";
+
+  let html = "";
+  if (c.status === "done") {
+    const same = !c.old_only.length && !c.new_only.length;
+    html += `<div class="compare-meta">共享快照 <b>${esc(c.snapshot || "?")}</b> · 共同订单 <b>${c.common}</b> 笔</div>`;
+    if (same) {
+      html += `<div class="compare-same ok-text">两边订单号完全一致，没有单边可见的订单。</div>`;
+    } else {
+      html += `
+        <div class="compare-cols">
+          <div class="compare-col">
+            <div class="compare-col-head">仅${esc(c.old.account)}可见（${c.old_only.length}）</div>
+            <div class="chips">${orderChips(c.old_only)}</div>
+          </div>
+          <div class="compare-col">
+            <div class="compare-col-head">仅${esc(c.new.account)}可见（${c.new_only.length}）</div>
+            <div class="chips">${orderChips(c.new_only)}</div>
+          </div>
+        </div>`;
+    }
+    html += sideLine(c.old.account, c.old) + sideLine(c.new.account, c.new);
+  } else if (c.status === "failed") {
+    html += `<div class="compare-fail">对照未完成：两边都查成功才能列出差异。</div>`;
+    html += sideLine(c.old.account, c.old) + sideLine(c.new.account, c.new);
+  } else {
+    html += `<div class="compare-meta muted">对照与入库、试连共用两个连接名额；提交或回滚挂起的入库可腾出名额。</div>`;
+    html += sideLine(c.old.account, c.old) + sideLine(c.new.account, c.new);
+  }
+  box.innerHTML = html;
+}
+
+let lastCompareId = 0;
+function watchCompare(state) {
+  const c = state.compare;
+  if (!c) { lastCompareId = 0; return; }
+  if (c.id === lastCompareId) return;
+  if (c.status === "done") {
+    lastCompareId = c.id;
+    const x = c.old_only.length, y = c.new_only.length;
+    toast(x || y
+      ? `对照完成：仅${c.old.account} ${x} 笔，仅${c.new.account} ${y} 笔`
+      : "对照完成：两边订单号一致", "ok");
+  } else if (c.status === "failed") {
+    lastCompareId = c.id;
+    const bad = [c.old, c.new].find((s) => s.ok === false);
+    toast(`对照失败：${bad ? `${bad.account} ${bad.error}` : "未知原因"}`, "bad");
+  }
 }
 
 function renderSlots(state) {
@@ -326,6 +428,10 @@ $("#btn-fill-valid").addEventListener("click", () => {
   $("#switch-dsn").dataset.touched = "1";
   $("#switch-label").value = latest.hint?.label || "新账号";
 });
+
+$("#btn-compare").addEventListener("click", () =>
+  act(() => api("/api/compare", { method: "POST" }),
+      "对照已受理：等待连接名额，页面会自动刷新进度"));
 
 $("#btn-fill-invalid").addEventListener("click", () => {
   if (!latest?.invalid_dsn) return;

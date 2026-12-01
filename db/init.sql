@@ -29,3 +29,25 @@ GRANT CONNECT ON DATABASE orders TO order_old, order_new;
 GRANT USAGE ON SCHEMA public TO order_old, order_new;
 GRANT SELECT, INSERT, DELETE, TRUNCATE ON orders TO order_old, order_new;
 GRANT USAGE, SELECT ON SEQUENCE orders_id_seq TO order_old, order_new;
+
+-- Row-level security: each role only sees the rows it wrote itself
+-- (db_user = current_user).  This is what makes the two accounts' order
+-- queries disagree -- orders committed before a switch are invisible to the
+-- new account and vice versa -- so the 对照 (compare) page has something
+-- one-sided to find.  The same USING expression doubles as the INSERT check,
+-- and the app always inserts its own current_user, so writes are unaffected.
+-- Superusers (e.g. postgres) bypass RLS and still see every row.
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public' AND tablename = 'orders'
+          AND policyname = 'orders_visible_to_writer'
+    ) THEN
+        CREATE POLICY orders_visible_to_writer ON orders
+            USING (db_user = current_user);
+    END IF;
+END
+$$;
